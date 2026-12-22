@@ -1944,6 +1944,14 @@ async def dashboard(request: Request, token: str | None = Query(default=None)):
     .badge.cam_recording {{ background:#35261a; color:#ffb673; }}
     .item-title {{ font-weight:700; margin-bottom:3px; }}
     .txt {{ white-space:pre-wrap; line-height:1.5; color:#eef2fb; overflow-wrap:anywhere; }}
+    .act-list {{ display:flex; flex-direction:column; gap:8px; margin-top:8px; }}
+    .act-block {{ background:#0f1420; border:1px solid #222b3e; border-radius:10px; padding:10px 12px; }}
+    .act-hdr {{ display:flex; align-items:center; gap:7px; flex-wrap:wrap; margin-bottom:5px; }}
+    .act-ts {{ background:#1b2336; color:#9eb8ff; font-size:11px; font-weight:700; padding:2px 7px; border-radius:6px; font-variant-numeric:tabular-nums; }}
+    .act-cat {{ background:#1a2b44; color:#8ec2ff; font-size:11px; font-weight:650; padding:2px 8px; border-radius:6px; }}
+    .act-body {{ font-size:14px; line-height:1.5; color:#e4eaf7; white-space:pre-wrap; overflow-wrap:anywhere; }}
+    .act-audio {{ margin-top:8px; background:#122420; border:1px solid #1f4d3f; border-radius:10px; padding:9px 12px; font-size:14px; color:#d8f5ea; }}
+    .act-audio-lbl {{ font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.04em; color:#5ee7b7; margin-bottom:3px; }}
     .sub {{ color:#b7c2da; font-size:13px; margin-top:6px; line-height:1.45; overflow-wrap:anywhere; }}
     .empty {{ color:#8b95ad; font-size:14px; padding:18px 4px; text-align:center; }}
     .muted {{ color:#8b95ad; font-size:13px; }}
@@ -2007,7 +2015,7 @@ async def dashboard(request: Request, token: str | None = Query(default=None)):
     <section id="tab-memory" class="panel active">
       <div class="card">
         <div class="search-row">
-          <input id="q" type="search" enterkeyhint="search" placeholder="Search transcripts..." onkeydown="if(event.key==='Enter'){{event.target.blur();loadMems();}}" />
+          <input id="q" type="search" enterkeyhint="search" placeholder="Search memories &amp; screen activity..." onkeydown="if(event.key==='Enter'){{event.target.blur();loadMems();}}" />
           <button type="button" class="btn" onclick="loadMems()">Go</button>
           <button type="button" class="btn secondary icon" aria-label="Refresh" onclick="loadMems()">&#x21bb;</button>
         </div>
@@ -2311,6 +2319,36 @@ async def dashboard(request: Request, token: str | None = Query(default=None)):
       return dt.toISOString();
     }}
 
+    function renderMemoryBody(text) {{
+      const raw = String(text || "");
+      let mainPart = raw;
+      let audioPart = "";
+      const marker = "\\n\\nSpoken audio:";
+      const audIdx = raw.indexOf(marker);
+      if (audIdx !== -1) {{
+        mainPart = raw.slice(0, audIdx).trim();
+        audioPart = raw.slice(audIdx + marker.length).trim();
+      }}
+      const chunks = mainPart.split(/\\n{{2,}}/).map(s => s.trim()).filter(Boolean);
+      const blockRe = /^\\[(\\d{{2}}:\\d{{2}})\\s*\\|\\s*([^\\]]+)\\]\\n([\\s\\S]+)$/;
+      const parsedBlocks = chunks.map(ch => ch.match(blockRe));
+      let htmlBody = "";
+      if (parsedBlocks.length && parsedBlocks.every(Boolean)) {{
+        htmlBody = '<div class="act-list">' + parsedBlocks.map(m =>
+          `<div class="act-block">` +
+          `<div class="act-hdr"><span class="act-ts">${{esc(m[1])}}</span><span class="act-cat">${{esc(m[2].trim())}}</span></div>` +
+          `<div class="act-body">${{esc(m[3].trim())}}</div>` +
+          `</div>`
+        ).join("") + '</div>';
+      }} else {{
+        htmlBody = `<div class="txt">${{esc(mainPart.slice(0, 2600))}}</div>`;
+      }}
+      if (audioPart) {{
+        htmlBody += `<div class="act-audio"><div class="act-audio-lbl">Spoken audio</div><div class="act-body">${{esc(audioPart)}}</div></div>`;
+      }}
+      return htmlBody;
+    }}
+
     async function loadMems() {{
       const q = document.getElementById("q").value.trim();
       const fromStr = document.getElementById("fromDate").value;
@@ -2354,7 +2392,7 @@ async def dashboard(request: Request, token: str | None = Query(default=None)):
             (m.speaker ? `<span>${{esc(m.speaker)}}</span>` : "") +
             `</div>` +
             (m.title ? `<div class="item-title">${{esc(m.title)}}</div>` : "") +
-            `<div class="txt">${{esc((m.text || "").slice(0, 1200))}}</div>` +
+            renderMemoryBody(m.text || "") +
             `</div>`;
         }}
         el.innerHTML = htmlOut;
