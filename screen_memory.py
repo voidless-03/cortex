@@ -1,29 +1,34 @@
-"""Cortex Screen Memory: RapidOCR (PP-OCRv4 ONNX) + optional OFA enrichment.
+"""Cortex Screen Memory: Tesseract 5 (English) + OFA PII redaction + free summary.
 
 Extracts cropped keyframes from screen recordings (stripping status bar & home
-bar), reconstructs readable lines/paragraphs from RapidOCR bounding boxes,
-deduplicates scrolling frames (local Jaccard + optional OFA /v1/cluster),
-classifies app/activity categories via OFA /v1/decide, and redacts actual PII
-with strict word-boundary validation via regex + optional OFA /v1/span-ops.
+bar), auto-inverts dark-mode screens for crisp English OCR via Tesseract 5,
+deduplicates repeated/idle frames, scrubs sensitive PII locally (regex + optional
+OFA /v1/span-ops), and turns unique screens into a clean plain-English summary
+via optional free OpenRouter models (fallback: structured timestamped blocks).
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
-import statistics
 import subprocess
 import tempfile
-import threading
 from pathlib import Path
 from typing import Any
 
 import httpx
+from PIL import Image, ImageOps, ImageStat
 
 log = logging.getLogger("cortex.screen_memory")
 
 OFA_URL = os.environ.get("OFA_URL", "").strip().rstrip("/")
 OFA_API_KEY = os.environ.get("OFA_API_KEY", "").strip()
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_MODEL = (
+    os.environ.get("OPENROUTER_MODEL", "nvidia/nemotron-3.5-lightning:free").strip()
+    or "nvidia/nemotron-3.5-lightning:free"
+)
 
 ACTIVITY_OPTIONS = [
     "iPhone Settings",
@@ -40,9 +45,6 @@ ACTIVITY_OPTIONS = [
     "Coding & Terminal",
 ]
 
-_ocr_engine = None
-_ocr_lock = threading.Lock()
-
 _CARD_RE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _OTP_RE = re.compile(r"(?i)\b(code|otp|pin|passcode|verification)\s*[:#=-]?\s*(\d{4,8})\b")
@@ -54,19 +56,6 @@ _NOISE_EXACT = {
     "5g", "5g+", "lte", "4g", "3g", "wifi", "wi-fi", "sos",
     "qwertyuiop", "asdfghjkl", "zxcvbnm",
 }
-
-
-def get_ocr_engine():
-    global _ocr_engine
-    if _ocr_engine is not None:
-        return _ocr_engine
-    with _ocr_lock:
-        if _ocr_engine is None:
-            from rapidocr_onnxruntime import RapidOCR
-            log.info("Loading RapidOCR (PP-OCRv4 ONNX) engine...")
-            _ocr_engine = RapidOCR()
-            log.info("Loaded RapidOCR engine")
-    return _ocr_engine
 
 
 def _format_mmss(sec: float) -> str:
@@ -85,7 +74,7 @@ def _extract_keyframes(
     if dur < 20.0:
         step = max(3.0, dur / 3.0)
     pattern = str(tmp_dir / "f_%03d.jpg")
-    # Crop out top status bar (6%) and bottom home indicator (4%), keep up to 1080px wide for crisp text
+    # Crop out top status bar (6%) and bottom home indicator (4%), keep up to 1080px wide
     vf = f"crop=iw:ih*0.90:0:ih*0.06,fps=1/{step:.2f},scale='min(1080,iw)':-2"
     res = subprocess.run(
         [
@@ -106,7 +95,7 @@ def _extract_keyframes(
     return [(i * step, fp) for i, fp in enumerate(frames)]
 
 
-def _is_keyboard_or_chrome_noise(line: str) -> bool:
+def _is_noise_line(line: str) -> bool:
     s = line.strip()
     if not s:
         return True
@@ -123,25 +112,29 @@ def _is_keyboard_or_chrome_noise(line: str) -> bool:
     tokens = low.split()
     if len(tokens) >= 5 and all(len(t) == 1 and t.isalpha() for t in tokens):
         return True
+    # Drop pure symbol/punctuation junk lines
+    if sum(c.isalnum() for c in s) < 2:
+        return True
     return False
 
 
-def _fix_ocr_spacing(text: str) -> str:
-    s = text.replace("\u201c", '"').replace("\u201d", '"').replace("\u2018", "'").replace("\u2019", "'")
-    s = s.replace("\uff08", "(").replace("\uff09", ")").replace("\uff0c", ",").replace("\uff1a", ":")
-    s = re.sub(r",(?=[A-Za-z])", ", ", s)
-    s = re.sub(r":(?!//)(?=[A-Za-z$])", ": ", s)
-    s = re.sub(r"(?<=\d)(?=[a-z]{3,})", " ", s)
-    s = re.sub(r"(?<=[A-Za-z0-9])\(", " (", s)
-    s = re.sub(r"\)(?=[A-Za-z])", ") ", s)
-    s = re.sub(r"(?<=[a-z])(?=\$\d)", " ", s)
-    s = re.sub(r"[ \t]+", " ", s)
-    s = re.sub(r"\n{3,}", "\n\n", s)
-    return s.strip()
+def _clean_ocr_text(raw: str) -> str:
+    cleaned: list[str] = []
+    prev_low = ""
+    for line in raw.splitlines():
+        norm = re.sub(r"[ \t]+", " ", line).strip()
+        if _is_noise_line(norm):
+            continue
+        low = norm.lower()
+        if low == prev_low:
+            continue
+        cleaned.append(norm)
+        prev_low = low
+    return "\n".join(cleaned).strip()
 
 
 def _truncate_clean(text: str, limit: int = 280) -> str:
-    s = text.strip()
+    s = re.sub(r"\s+", " ", text).strip()
     if len(s) <= limit:
         return s
     cut = s[:limit]
@@ -151,103 +144,39 @@ def _truncate_clean(text: str, limit: int = 280) -> str:
     return f"{cut}…"
 
 
-def _reconstruct_layout(result: list[Any]) -> str:
-    boxes: list[dict[str, Any]] = []
-    for item in result:
-        if not item or len(item) < 3:
-            continue
-        bbox, raw_txt, raw_score = item[0], item[1], item[2]
-        try:
-            conf = float(raw_score)
-        except Exception:
-            conf = 0.0
-        if conf < 0.55:
-            continue
-        txt = re.sub(r"\s+", " ", str(raw_txt or "").strip())
-        if _is_keyboard_or_chrome_noise(txt):
-            continue
-        try:
-            ys = [float(p[1]) for p in bbox]
-            xs = [float(p[0]) for p in bbox]
-            y_top, y_bot = min(ys), max(ys)
-            x_left = min(xs)
-        except Exception:
-            continue
-        h = max(8.0, y_bot - y_top)
-        boxes.append({
-            "text": txt,
-            "x": x_left,
-            "y_top": y_top,
-            "y_bot": y_bot,
-            "y_mid": (y_top + y_bot) / 2.0,
-            "h": h,
-        })
-
-    if not boxes:
-        return ""
-
-    boxes.sort(key=lambda b: (b["y_mid"], b["x"]))
-    lines: list[dict[str, Any]] = []
-    for b in boxes:
-        if lines and abs(b["y_mid"] - lines[-1]["y_mid"]) <= 0.6 * max(b["h"], lines[-1]["h"]):
-            lines[-1]["items"].append(b)
-            lines[-1]["y_top"] = min(lines[-1]["y_top"], b["y_top"])
-            lines[-1]["y_bot"] = max(lines[-1]["y_bot"], b["y_bot"])
-            lines[-1]["h"] = max(lines[-1]["h"], b["h"])
-            lines[-1]["y_mid"] = (lines[-1]["y_top"] + lines[-1]["y_bot"]) / 2.0
-        else:
-            lines.append({
-                "items": [b],
-                "y_top": b["y_top"],
-                "y_bot": b["y_bot"],
-                "y_mid": b["y_mid"],
-                "h": b["h"],
-            })
-
-    line_texts: list[tuple[dict[str, Any], str]] = []
-    prev_low = ""
-    for ln in lines:
-        ln["items"].sort(key=lambda b: b["x"])
-        joined = _fix_ocr_spacing(" ".join(b["text"] for b in ln["items"]))
-        if _is_keyboard_or_chrome_noise(joined):
-            continue
-        low = joined.lower()
-        if low == prev_low:
-            continue
-        line_texts.append((ln, joined))
-        prev_low = low
-
-    if not line_texts:
-        return ""
-
-    median_h = statistics.median(ln["h"] for ln, _ in line_texts)
-    parts: list[str] = [line_texts[0][1]]
-    prev_ln = line_texts[0][0]
-    for ln, txt in line_texts[1:]:
-        gap = ln["y_top"] - prev_ln["y_bot"]
-        if gap <= 1.35 * median_h and not txt.startswith(("•", "-", "*")):
-            parts[-1] = f"{parts[-1]} {txt}"
-        else:
-            parts.append(txt)
-        prev_ln = ln
-
-    return _fix_ocr_spacing("\n".join(parts))
-
-
 def ocr_image_sync(img_path: Path) -> str:
     if not img_path.exists() or img_path.stat().st_size < 256:
         return ""
+    tmp_png: Path | None = None
     try:
-        engine = get_ocr_engine()
-        with _ocr_lock:
-            result, _elapse = engine(str(img_path))
-        if not result:
+        with Image.open(img_path) as im:
+            gray = im.convert("L")
+            mean_val = ImageStat.Stat(gray).mean[0]
+            # Auto-invert dark-mode screenshots so Tesseract sees dark text on light background
+            if mean_val < 128.0:
+                gray = ImageOps.invert(gray)
+            gray = ImageOps.autocontrast(gray, cutoff=1)
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                tmp_png = Path(tf.name)
+            gray.save(tmp_png, format="PNG")
+
+        res = subprocess.run(
+            ["tesseract", str(tmp_png), "stdout", "--oem", "1", "--psm", "6", "-l", "eng"],
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        if res.returncode != 0:
+            log.warning("Tesseract failed for %s: %s", img_path.name, (res.stderr or "")[:160])
             return ""
-        text = _reconstruct_layout(result)
-        return text if len(text) >= 18 else ""
+        text = _clean_ocr_text(res.stdout or "")
+        return text if len(text) >= 20 else ""
     except Exception as e:
-        log.warning("RapidOCR failed for %s: %s", img_path.name, e)
+        log.warning("Tesseract OCR error for %s: %s", img_path.name, e)
         return ""
+    finally:
+        if tmp_png is not None:
+            tmp_png.unlink(missing_ok=True)
 
 
 def _word_set(text: str) -> set[str]:
@@ -260,6 +189,29 @@ def _jaccard(a: set[str], b: set[str]) -> float:
     inter = len(a & b)
     union = len(a | b)
     return inter / union if union else 0.0
+
+
+def _dedupe_frames(items: list[dict[str, Any]], max_unique: int = 10) -> list[dict[str, Any]]:
+    kept: list[dict[str, Any]] = []
+    kept_words: list[set[str]] = []
+    for it in items:
+        ws = _word_set(it["text"])
+        if len(ws) < 3:
+            continue
+        # Compare against the previous frame first (replace if richer)
+        if kept and _jaccard(kept_words[-1], ws) >= 0.62:
+            if len(it["text"]) > len(kept[-1]["text"]):
+                kept[-1] = it
+                kept_words[-1] = ws
+            continue
+        # Skip frames that closely repeat an earlier unique screen
+        if any(_jaccard(prev_ws, ws) >= 0.62 for prev_ws in kept_words):
+            continue
+        kept.append(it)
+        kept_words.append(ws)
+        if len(kept) >= max_unique:
+            break
+    return kept
 
 
 def _ofa_post(path: str, payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -278,42 +230,6 @@ def _ofa_post(path: str, payload: dict[str, Any]) -> dict[str, Any] | None:
     except Exception as e:
         log.warning("OFA %s request failed: %s", path, e)
         return None
-
-
-def _cluster_frames_ofa(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
-    if not items:
-        return [], False
-    deduped: list[dict[str, Any]] = []
-    for it in items:
-        ws = _word_set(it["text"])
-        if deduped and _jaccard(_word_set(deduped[-1]["text"]), ws) >= 0.72:
-            if len(it["text"]) > len(deduped[-1]["text"]):
-                deduped[-1] = it
-            continue
-        deduped.append(it)
-
-    if not OFA_URL or len(deduped) < 2:
-        return deduped, False
-
-    res = _ofa_post(
-        "/v1/cluster",
-        {
-            "items": [d["text"][:1000] for d in deduped],
-            "threshold": 0.65,
-        },
-    )
-    if not res or not isinstance(res.get("clusters"), list):
-        return deduped, False
-
-    keep_indices: list[int] = []
-    for cl in res["clusters"]:
-        members = [int(i) for i in (cl.get("members") or []) if 0 <= int(i) < len(deduped)]
-        if not members:
-            continue
-        best_idx = max(members, key=lambda idx: len(deduped[idx]["text"]))
-        keep_indices.append(best_idx)
-    keep_indices = sorted(set(keep_indices))
-    return ([deduped[i] for i in keep_indices] or deduped), True
 
 
 def _heuristic_activity(text: str) -> str:
@@ -381,15 +297,13 @@ def _apply_safe_span_ops(text: str, ops: list[dict[str, Any]]) -> str:
             continue
         if end < n and text[end].isalnum():
             continue
-        snippet = text[start:end]
-        if not _looks_like_real_pii(snippet):
+        if not _looks_like_real_pii(text[start:end]):
             continue
         valid.append((start, end))
 
     if not valid:
         return text
 
-    # Sort right-to-left and skip overlapping spans
     valid.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
     out = text
     last_start = n + 1
@@ -451,13 +365,117 @@ def _sanitize_text(text: str) -> tuple[str, bool]:
     return "\n".join(out_parts), used_ofa
 
 
-def analyze_screen_video_sync(video_path: Path, duration_sec: float) -> dict[str, Any]:
+def _parse_summary_json(raw: str) -> dict[str, Any] | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if s.startswith("```"):
+        s = re.sub(r"^```(?:json)?\s*", "", s)
+        s = re.sub(r"\s*```$", "", s)
+    m = re.search(r"\{[\s\S]*\}", s)
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(0))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _summarize_with_openrouter(
+    screens: list[dict[str, Any]],
+    transcript: str = "",
+) -> tuple[list[str], str, bool]:
+    if not OPENROUTER_API_KEY or not screens:
+        return [], "", False
+
+    parts: list[str] = []
+    total = 0
+    for sc in screens:
+        block = f"[{_format_mmss(sc['ts'])}]\n{sc['text'][:550]}"
+        if total + len(block) > 6000:
+            break
+        parts.append(block)
+        total += len(block) + 2
+    if transcript:
+        parts.append(f"[Spoken audio]\n{transcript[:1000]}")
+    user_content = "\n\n".join(parts)
+
+    system_prompt = (
+        "You summarize what a user did on their phone during a screen recording segment from OCR text "
+        "(and optional speech). Ignore UI chrome, keyboard suggestions, battery/time, and garbled OCR artifacts. "
+        "Be concrete and specific about apps, topics, pages, and actions. Never invent facts not in the text.\n"
+        "Return ONLY valid JSON with no markdown fences:\n"
+        '{"apps": ["App1", "App2"], "headline": "One crisp plain-English sentence summarizing what happened.", '
+        '"bullets": ["Concrete action or topic 1.", "Concrete action or topic 2."]}\n'
+        "Keep 2 to 5 short, clear bullets."
+    )
+
+    models_to_try = [OPENROUTER_MODEL]
+    if OPENROUTER_MODEL != "openrouter/free":
+        models_to_try.append("openrouter/free")
+
+    for model in models_to_try:
+        try:
+            payload: dict[str, Any] = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_content},
+                ],
+                "temperature": 0.1,
+                "max_tokens": 500,
+                "reasoning": {"enabled": False},
+            }
+            with httpx.Client(timeout=35.0) as client:
+                r = client.post(
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                )
+            if r.status_code != 200:
+                log.warning("OpenRouter (%s) HTTP %d: %s", model, r.status_code, r.text[:160])
+                continue
+            body = r.json()
+            content = ((body.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+            parsed = _parse_summary_json(content)
+            if not parsed:
+                log.warning("OpenRouter (%s) returned non-JSON summary: %r", model, content[:160])
+                continue
+            apps = [str(a).strip() for a in (parsed.get("apps") or []) if str(a).strip()][:5]
+            headline = str(parsed.get("headline") or "").strip()
+            bullets = [str(b).strip().lstrip("•-* ").strip() for b in (parsed.get("bullets") or []) if str(b).strip()][:5]
+            if not headline and not bullets:
+                continue
+            lines: list[str] = []
+            if headline:
+                lines.append(headline)
+            if bullets:
+                if lines:
+                    lines.append("")
+                lines.extend(f"• {b}" for b in bullets)
+            return apps, "\n".join(lines).strip(), True
+        except Exception as e:
+            log.warning("OpenRouter (%s) summary failed: %s", model, e)
+
+    return [], "", False
+
+
+def analyze_screen_video_sync(
+    video_path: Path,
+    duration_sec: float,
+    transcript: str = "",
+) -> dict[str, Any]:
     empty = {
         "activities": [],
         "summary": "",
         "frames_analyzed": 0,
         "unique_screens": 0,
         "ofa_used": False,
+        "summarizer_used": False,
     }
     if not video_path.exists() or video_path.stat().st_size < 1024:
         return empty
@@ -466,41 +484,62 @@ def analyze_screen_video_sync(video_path: Path, duration_sec: float) -> dict[str
         frames = _extract_keyframes(video_path, duration_sec, Path(td))
         if not frames:
             return empty
-        items: list[dict[str, Any]] = []
+        raw_items: list[dict[str, Any]] = []
         for ts, fp in frames:
             txt = ocr_image_sync(fp)
             if txt:
-                items.append({"ts": ts, "text": txt})
-        if not items:
+                raw_items.append({"ts": ts, "text": txt})
+        if not raw_items:
             return {**empty, "frames_analyzed": len(frames)}
 
-        unique, used_cluster = _cluster_frames_ofa(items)
-        ofa_used = used_cluster
+        unique = _dedupe_frames(raw_items, max_unique=10)
+        ofa_used = False
+        sanitized_screens: list[dict[str, Any]] = []
+        for it in unique:
+            clean_txt, u_san = _sanitize_text(it["text"])
+            ofa_used = ofa_used or u_san
+            if clean_txt:
+                sanitized_screens.append({"ts": it["ts"], "text": clean_txt})
+
+        if not sanitized_screens:
+            return {**empty, "frames_analyzed": len(frames)}
+
+        clean_tx, u_tx = _sanitize_text(transcript) if transcript else ("", False)
+        ofa_used = ofa_used or u_tx
+
+        apps, llm_summary, used_llm = _summarize_with_openrouter(sanitized_screens, clean_tx)
+        if used_llm and llm_summary:
+            return {
+                "activities": apps or ["Screen"],
+                "summary": llm_summary,
+                "frames_analyzed": len(frames),
+                "unique_screens": len(sanitized_screens),
+                "ofa_used": ofa_used,
+                "summarizer_used": True,
+            }
+
+        # Fallback: structured timestamped blocks (no dot soup, PII already redacted)
         activities: list[str] = []
         seen_acts: set[str] = set()
         blocks: list[str] = []
         total_len = 0
-
-        for it in unique:
-            act, u_dec = _classify_activity(it["text"])
+        for sc in sanitized_screens:
+            act, u_dec = _classify_activity(sc["text"])
             ofa_used = ofa_used or u_dec
             if act not in seen_acts:
                 seen_acts.add(act)
                 activities.append(act)
-            snippet = _truncate_clean(it["text"], 280)
-            block = f"[{_format_mmss(it['ts'])} | {act}]\n{snippet}"
+            block = f"[{_format_mmss(sc['ts'])} | {act}]\n{_truncate_clean(sc['text'], 280)}"
             if total_len + len(block) > 2600:
                 break
             blocks.append(block)
             total_len += len(block) + 2
 
-        raw_summary = "\n\n".join(blocks)
-        clean_summary, u_san = _sanitize_text(raw_summary)
-        ofa_used = ofa_used or u_san
         return {
             "activities": activities,
-            "summary": clean_summary,
+            "summary": "\n\n".join(blocks),
             "frames_analyzed": len(frames),
-            "unique_screens": len(unique),
+            "unique_screens": len(sanitized_screens),
             "ofa_used": ofa_used,
+            "summarizer_used": False,
         }

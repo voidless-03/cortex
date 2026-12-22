@@ -1102,17 +1102,20 @@ async def process_recording(rec_path_str: str) -> None:
         finally:
             tmp_mp3.unlink(missing_ok=True)
 
-    # Extract contextual visual Screen Activity memory via RapidOCR + optional OFA
+    # Extract contextual visual Screen Activity memory via Tesseract + OFA PII scrub + free summary
     screen_info: dict[str, Any] = {}
     if kind == "screen" and duration >= 3.0:
         try:
-            screen_info = await asyncio.to_thread(screen_memory.analyze_screen_video_sync, resolved, duration)
+            screen_info = await asyncio.to_thread(
+                screen_memory.analyze_screen_video_sync, resolved, duration, transcript
+            )
             log.info(
-                "Screen memory %s: frames=%d unique=%d ofa=%s activities=%s",
+                "Screen memory %s: frames=%d unique=%d ofa=%s llm=%s activities=%s",
                 display_name,
                 screen_info.get("frames_analyzed", 0),
                 screen_info.get("unique_screens", 0),
                 screen_info.get("ofa_used", False),
+                screen_info.get("summarizer_used", False),
                 screen_info.get("activities", []),
             )
         except Exception as e:
@@ -1122,7 +1125,7 @@ async def process_recording(rec_path_str: str) -> None:
     if screen_info.get("summary"):
         acts = ", ".join(screen_info.get("activities", [])[:4]) or "Screen"
         dur_lbl = f"{int(round(duration / 60))}m" if duration >= 90 else f"{int(round(duration))}s"
-        title = f"Screen Activity · {acts} ({dur_lbl})"
+        title = f"{acts} ({dur_lbl})"
         memory_body = screen_info["summary"] + (f"\n\nSpoken audio: {transcript}" if transcript else "")
         add_memory(
             source="screen_activity",
@@ -1952,6 +1955,10 @@ async def dashboard(request: Request, token: str | None = Query(default=None)):
     .act-body {{ font-size:14px; line-height:1.5; color:#e4eaf7; white-space:pre-wrap; overflow-wrap:anywhere; }}
     .act-audio {{ margin-top:8px; background:#122420; border:1px solid #1f4d3f; border-radius:10px; padding:9px 12px; font-size:14px; color:#d8f5ea; }}
     .act-audio-lbl {{ font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.04em; color:#5ee7b7; margin-bottom:3px; }}
+    .sum-card {{ background:#0f1420; border:1px solid #222b3e; border-radius:12px; padding:12px 14px; margin-top:6px; }}
+    .sum-lead {{ font-size:14.5px; font-weight:600; line-height:1.5; color:#eef2fb; margin-bottom:8px; }}
+    .sum-list {{ margin:0; padding-left:18px; display:flex; flex-direction:column; gap:6px; }}
+    .sum-list li {{ font-size:14px; line-height:1.48; color:#d5ddef; }}
     .sub {{ color:#b7c2da; font-size:13px; margin-top:6px; line-height:1.45; overflow-wrap:anywhere; }}
     .empty {{ color:#8b95ad; font-size:14px; padding:18px 4px; text-align:center; }}
     .muted {{ color:#8b95ad; font-size:13px; }}
@@ -2332,6 +2339,9 @@ async def dashboard(request: Request, token: str | None = Query(default=None)):
       const chunks = mainPart.split(/\\n{{2,}}/).map(s => s.trim()).filter(Boolean);
       const blockRe = /^\\[(\\d{{2}}:\\d{{2}})\\s*\\|\\s*([^\\]]+)\\]\\n([\\s\\S]+)$/;
       const parsedBlocks = chunks.map(ch => ch.match(blockRe));
+      const allLines = mainPart.split(/\\n/).map(s => s.trim()).filter(Boolean);
+      const bulletLines = allLines.filter(l => /^[•\\-]\\s+/.test(l));
+      const leadLines = allLines.filter(l => !/^[•\\-]\\s+/.test(l));
       let htmlBody = "";
       if (parsedBlocks.length && parsedBlocks.every(Boolean)) {{
         htmlBody = '<div class="act-list">' + parsedBlocks.map(m =>
@@ -2340,6 +2350,13 @@ async def dashboard(request: Request, token: str | None = Query(default=None)):
           `<div class="act-body">${{esc(m[3].trim())}}</div>` +
           `</div>`
         ).join("") + '</div>';
+      }} else if (bulletLines.length) {{
+        htmlBody =
+          `<div class="sum-card">` +
+          (leadLines.length ? `<div class="sum-lead">${{esc(leadLines.join(" "))}}</div>` : "") +
+          `<ul class="sum-list">` +
+          bulletLines.map(b => `<li>${{esc(b.replace(/^[•\\-]\\s+/, ""))}}</li>`).join("") +
+          `</ul></div>`;
       }} else {{
         htmlBody = `<div class="txt">${{esc(mainPart.slice(0, 2600))}}</div>`;
       }}
