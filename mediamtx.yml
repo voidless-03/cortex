@@ -1,0 +1,43 @@
+rtsp: no
+hls: no
+webrtc: no
+srt: no
+api: no
+metrics: no
+pprof: no
+
+rtmp: yes
+rtmpAddress: :1935
+rtmpEncryption: "no"
+
+authMethod: http
+authHTTPAddress: http://cortex-api:8000/internal/rtmp-auth
+
+paths:
+  "~^cam/.+$":
+    record: yes
+    recordPath: /data/recordings/%path/%Y-%m-%d_%H-%M-%S
+    recordFormat: fmp4
+    recordSegmentDuration: 10m
+    recordDeleteAfter: 0s
+    runOnAvailable: >-
+      sh -c 'wget -qO- --post-data="{\"path\":\"$MTX_PATH\"}" --header="Content-Type: application/json" http://cortex-api:8000/internal/stream-started || true; exec ffmpeg -y -hide_banner -loglevel error -i "rtmp://127.0.0.1:1935/$MTX_PATH" -vf fps=0.5 -q:v 4 -update 1 /data/live/cam.jpg'
+    runOnAvailableRestart: yes
+    runOnUnavailable: >-
+      sh -c 'wget -qO- --post-data="{\"path\":\"$MTX_PATH\"}" --header="Content-Type: application/json" http://cortex-api:8000/internal/stream-ended || true'
+    runOnRecordSegmentComplete: >-
+      sh -c 'wget -qO- --post-data="{\"path\":\"$MTX_SEGMENT_PATH\"}" --header="Content-Type: application/json" http://cortex-api:8000/internal/recording-done || true'
+
+  all_others:
+    record: yes
+    recordPath: /data/recordings/%path/%Y-%m-%d_%H-%M-%S
+    recordFormat: fmp4
+    recordSegmentDuration: 10m
+    recordDeleteAfter: 0s
+    runOnAvailable: >-
+      sh -c 'wget -qO- --post-data="{\"path\":\"$MTX_PATH\"}" --header="Content-Type: application/json" http://cortex-api:8000/internal/stream-started || true; exec ffmpeg -y -hide_banner -loglevel error -i "rtmp://127.0.0.1:1935/$MTX_PATH" -vf fps=0.5 -q:v 4 -update 1 /data/live/latest.jpg'
+    runOnAvailableRestart: yes
+    runOnUnavailable: >-
+      sh -c 'wget -qO- --post-data="{\"path\":\"$MTX_PATH\"}" --header="Content-Type: application/json" http://cortex-api:8000/internal/stream-ended || true'
+    runOnRecordSegmentComplete: >-
+      sh -c 'wget -qO- --post-data="{\"path\":\"$MTX_SEGMENT_PATH\"}" --header="Content-Type: application/json" http://cortex-api:8000/internal/recording-done || true'

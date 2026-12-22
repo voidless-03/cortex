@@ -1,0 +1,29 @@
+services:
+  cortex-api:
+    build: .
+    container_name: cortex-api
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8013:8000"
+    env_file:
+      - .env
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+
+  cortex-rtmp:
+    image: bluenviron/mediamtx:latest-ffmpeg
+    container_name: cortex-rtmp
+    restart: unless-stopped
+    ports:
+      - "0.0.0.0:1935:1935"
+    volumes:
+      - ./mediamtx.yml:/mediamtx.yml:ro
+      - ./data:/data
+    depends_on:
+      cortex-api:
+        condition: service_healthy
