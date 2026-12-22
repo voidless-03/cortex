@@ -1603,16 +1603,33 @@ async def cam_latest(request: Request, token: str | None = Query(default=None)):
 @app.get("/recordings")
 async def recordings_list(
     request: Request,
-    limit: int = Query(default=30, ge=1, le=100),
+    q: str = Query(default=""),
+    from_ts: str = Query(default=""),
+    to_ts: str = Query(default=""),
+    limit: int = Query(default=100, ge=1, le=200),
     token: str | None = Query(default=None),
 ) -> dict[str, Any]:
     require_token(request, token)
+    clauses: list[str] = []
+    params: list[Any] = []
+    q_clean = q.strip()
+    if q_clean:
+        like = f"%{q_clean}%"
+        clauses.append("(filename LIKE ? OR transcript_text LIKE ?)")
+        params.extend([like, like])
+    if from_ts.strip():
+        clauses.append("created_at >= ?")
+        params.append(from_ts.strip())
+    if to_ts.strip():
+        clauses.append("created_at <= ?")
+        params.append(to_ts.strip())
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with db() as conn:
         rows = conn.execute(
-            """SELECT id, created_at, filename, size_bytes, duration_sec, status,
-                      gdrive_file_id, gdrive_url, transcript_text, error_msg
-               FROM recordings ORDER BY id DESC LIMIT ?""",
-            (limit,),
+            f"""SELECT id, created_at, filename, size_bytes, duration_sec, status,
+                       gdrive_file_id, gdrive_url, transcript_text, error_msg
+                FROM recordings {where} ORDER BY id DESC LIMIT ?""",
+            (*params, limit),
         ).fetchall()
     return {"ok": True, "count": len(rows), "items": [dict(r) for r in rows]}
 
@@ -1858,17 +1875,12 @@ async def dashboard(request: Request, token: str | None = Query(default=None)):
     drive_shortcuts = ""
     if screen_private:
         drive_shortcuts = '<div class="drive-grid"><span class="stat-pill on">Drive → Private (owner only)</span></div>'
-    elif GDRIVE_SCREEN_FOLDER_ID or GDRIVE_AUDIO_FOLDER_ID:
-        btns = []
-        if GDRIVE_SCREEN_FOLDER_ID:
-            btns.append(
-                f'<a class="btn secondary drive-btn" href="https://drive.google.com/drive/folders/{html.escape(GDRIVE_SCREEN_FOLDER_ID)}" target="_blank" rel="noopener">Open Screen Folder</a>'
-            )
-        if GDRIVE_AUDIO_FOLDER_ID:
-            btns.append(
-                f'<a class="btn secondary drive-btn" href="https://drive.google.com/drive/folders/{html.escape(GDRIVE_AUDIO_FOLDER_ID)}" target="_blank" rel="noopener">Open Audio Folder</a>'
-            )
-        drive_shortcuts = f'<div class="drive-grid">{"".join(btns)}</div>'
+    elif GDRIVE_SCREEN_FOLDER_ID:
+        drive_shortcuts = (
+            '<div class="drive-grid">'
+            f'<a class="btn secondary drive-btn" href="https://drive.google.com/drive/folders/{html.escape(GDRIVE_SCREEN_FOLDER_ID)}" target="_blank" rel="noopener">Open Screen Folder</a>'
+            '</div>'
+        )
 
     drive_pill = (
         '<span class="stat-pill on">Drive</span>'
@@ -1895,8 +1907,8 @@ async def dashboard(request: Request, token: str | None = Query(default=None)):
     * {{ box-sizing:border-box; }}
     html, body {{ background:#0c0e13; color:#e8ecf5; font-family:ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,sans-serif; margin:0; padding:0; overflow-x:hidden; -webkit-tap-highlight-color:transparent; }}
     a {{ color:#7aa2ff; text-decoration:none; }}
-    .topbar {{ position:sticky; top:0; z-index:20; background:rgba(12,14,19,0.92); backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); border-bottom:1px solid #1f2636; padding:calc(10px + env(safe-area-inset-top)) 14px 10px; }}
-    .topbar-inner {{ max-width:920px; margin:0 auto; display:flex; flex-direction:column; gap:10px; }}
+    .topbar {{ position:fixed; top:0; left:0; right:0; z-index:30; background:rgba(12,14,19,0.94); backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); border-bottom:1px solid #1f2636; padding:calc(10px + env(safe-area-inset-top)) 14px 10px; }}
+    .topbar-inner {{ max-width:920px; margin:0 auto; display:flex; flex-direction:column; gap:8px; }}
     .brand-row {{ display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }}
     .brand {{ font-size:20px; font-weight:750; letter-spacing:-0.02em; margin:0; display:flex; align-items:center; gap:8px; }}
     .stats {{ display:flex; align-items:center; gap:6px; flex-wrap:wrap; }}
@@ -1904,6 +1916,8 @@ async def dashboard(request: Request, token: str | None = Query(default=None)):
     .stat-pill.on {{ background:#132f28; color:#4ee3ae; border-color:#1f5747; }}
     .stat-pill.live {{ background:#3b161b; color:#ff7b82; border-color:#6d232b; }}
     .connect-btn {{ padding:5px 10px; font-size:12px; min-height:32px; }}
+    .bottom-nav {{ position:fixed; left:0; right:0; bottom:0; z-index:30; background:rgba(12,14,19,0.94); backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); border-top:1px solid #1f2636; padding:8px 12px calc(10px + env(safe-area-inset-bottom)); }}
+    .bottom-nav-inner {{ max-width:920px; margin:0 auto; }}
     .tabs {{ display:grid; grid-template-columns:repeat(4,1fr); gap:6px; background:#121621; border:1px solid #22293b; border-radius:12px; padding:4px; }}
     .tab-btn {{ appearance:none; border:0; background:transparent; color:#93a0bd; font-size:14px; font-weight:650; padding:9px 8px; min-height:40px; border-radius:9px; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:6px; white-space:nowrap; }}
     .tab-btn.active {{ background:#222c44; color:#ffffff; box-shadow:0 1px 4px rgba(0,0,0,0.35); }}
@@ -1911,7 +1925,7 @@ async def dashboard(request: Request, token: str | None = Query(default=None)):
     .dot.show {{ display:inline-block; }}
     .tab-count {{ font-size:11px; font-weight:700; background:#192030; color:#9fb0d6; padding:1px 6px; border-radius:999px; }}
     .tab-btn.active .tab-count {{ background:#314063; color:#e5ecff; }}
-    .wrap {{ max-width:920px; margin:0 auto; padding:14px 14px calc(28px + env(safe-area-inset-bottom)); }}
+    .wrap {{ max-width:920px; margin:0 auto; padding:calc(66px + env(safe-area-inset-top)) 14px calc(92px + env(safe-area-inset-bottom)); }}
     .panel {{ display:none; }}
     .panel.active {{ display:block; }}
     .card {{ background:#151923; border:1px solid #252b3b; border-radius:14px; padding:14px; margin-bottom:14px; }}
@@ -1920,7 +1934,7 @@ async def dashboard(request: Request, token: str | None = Query(default=None)):
     .search-row {{ display:flex; gap:8px; align-items:stretch; margin-bottom:10px; }}
     input {{ background:#0f121a; color:#e8ecf5; border:1px solid #2a3246; border-radius:10px; padding:9px 12px; font-size:16px; min-height:44px; color-scheme:dark; width:100%; }}
     input:focus {{ outline:2px solid #5b8cff55; border-color:#5b8cff; }}
-    #q {{ flex:1; min-width:0; }}
+    #q, #recQ {{ flex:1; min-width:0; }}
     .btn {{ background:#5b8cff; color:#fff; border:0; border-radius:10px; padding:0 14px; min-height:44px; font-size:14px; font-weight:650; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; white-space:nowrap; }}
     .btn.secondary {{ background:#22293a; color:#d7def2; border:1px solid #2e374d; }}
     .btn.icon {{ width:44px; padding:0; font-size:17px; }}
@@ -1934,7 +1948,7 @@ async def dashboard(request: Request, token: str | None = Query(default=None)):
     .date-field label {{ font-size:11px; font-weight:700; color:#8b95ad; text-transform:uppercase; letter-spacing:0.04em; }}
     .date-actions {{ grid-column:1 / -1; display:flex; justify-content:flex-end; }}
     .meta-bar {{ display:flex; align-items:center; justify-content:space-between; font-size:12px; color:#8b95ad; margin-bottom:8px; }}
-    .day-hdr {{ position:sticky; top:108px; z-index:5; font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:0.05em; color:#96aef2; background:#101521; border:1px solid #232b3e; border-radius:9px; padding:7px 11px; margin:14px 0 8px; }}
+    .day-hdr {{ position:sticky; top:calc(56px + env(safe-area-inset-top)); z-index:5; font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:0.05em; color:#96aef2; background:#101521; border:1px solid #232b3e; border-radius:9px; padding:7px 11px; margin:14px 0 8px; }}
     .day-hdr:first-child {{ margin-top:2px; }}
     .item {{ border-top:1px solid #22293a; padding:11px 2px; font-size:15px; overflow-wrap:anywhere; }}
     .day-hdr + .item {{ border-top:0; padding-top:4px; }}
@@ -1963,7 +1977,7 @@ async def dashboard(request: Request, token: str | None = Query(default=None)):
     .empty {{ color:#8b95ad; font-size:14px; padding:18px 4px; text-align:center; }}
     .muted {{ color:#8b95ad; font-size:13px; }}
     img.screen {{ max-width:100%; width:auto; max-height:68vh; object-fit:contain; border-radius:12px; border:1px solid #252b3b; display:block; margin:10px auto 0; background:#090b10; }}
-    .drive-grid {{ display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:14px; }}
+    .drive-grid {{ display:grid; grid-template-columns:1fr; gap:8px; margin-bottom:14px; }}
     .drive-btn {{ width:100%; font-size:13px; padding:0 10px; }}
     .rec-card {{ border-top:1px solid #22293a; padding:12px 0; }}
     .rec-card:first-child {{ border-top:0; padding-top:2px; }}
@@ -1971,8 +1985,9 @@ async def dashboard(request: Request, token: str | None = Query(default=None)):
     .btn-link {{ display:inline-flex; align-items:center; justify-content:center; margin-top:8px; padding:8px 12px; min-height:38px; border-radius:9px; background:#1c2740; color:#8cb0ff; font-size:13px; font-weight:650; border:1px solid #2d406b; }}
     @media (min-width:760px) {{
       .topbar {{ padding:12px 20px; }}
-      .wrap {{ padding:18px 20px 36px; }}
-      .day-hdr {{ top:104px; }}
+      .bottom-nav {{ padding:10px 20px calc(10px + env(safe-area-inset-bottom)); }}
+      .wrap {{ padding:76px 20px 96px; }}
+      .day-hdr {{ top:60px; }}
     }}
     @media (max-width:420px) {{
       .drive-grid {{ grid-template-columns:1fr; }}
@@ -2009,12 +2024,6 @@ async def dashboard(request: Request, token: str | None = Query(default=None)):
           {drive_pill}
         </div>
       </div>
-      <nav class="tabs" aria-label="Views">
-        <button type="button" class="tab-btn active" data-tab="memory" onclick="showTab('memory')">Memory</button>
-        <button type="button" class="tab-btn" data-tab="live" onclick="showTab('live')">Live <span id="liveDot" class="{live_dot_cls}"></span></button>
-        <button type="button" class="tab-btn" data-tab="home" onclick="showTab('home')">Home</button>
-        <button type="button" class="tab-btn" data-tab="recordings" onclick="showTab('recordings')">Videos <span class="tab-count">{rec_count}</span></button>
-      </nav>
     </div>
   </header>
 
@@ -2182,13 +2191,53 @@ async def dashboard(request: Request, token: str | None = Query(default=None)):
       <div class="card">
         <div class="card-hdr">
           <h2>Recordings &amp; Drive</h2>
-          <span class="muted">{rec_count} saved</span>
         </div>
         {drive_shortcuts}
-        {rec_rows}
+        <div class="search-row">
+          <input id="recQ" type="search" enterkeyhint="search" placeholder="Search filenames &amp; transcripts..." onkeydown="if(event.key==='Enter'){{event.target.blur();loadRecs();}}" />
+          <button type="button" class="btn" onclick="loadRecs()">Go</button>
+          <button type="button" class="btn secondary icon" aria-label="Refresh" onclick="loadRecs()">&#x21bb;</button>
+        </div>
+        <div class="pill-strip" id="recPresets">
+          <button type="button" class="pill active" data-preset="all" onclick="setRecPreset('all')">All</button>
+          <button type="button" class="pill" data-preset="today" onclick="setRecPreset('today')">Today</button>
+          <button type="button" class="pill" data-preset="yesterday" onclick="setRecPreset('yesterday')">Yesterday</button>
+          <button type="button" class="pill" data-preset="7d" onclick="setRecPreset('7d')">7 Days</button>
+          <button type="button" class="pill" data-preset="30d" onclick="setRecPreset('30d')">30 Days</button>
+          <button type="button" class="pill" id="recCustomToggle" onclick="toggleRecDates()">Dates</button>
+        </div>
+        <div class="date-row" id="recDateRangeRow">
+          <div class="date-field">
+            <label for="recFromDate">From</label>
+            <input type="date" id="recFromDate" onchange="onRecCustomDate()" />
+          </div>
+          <div class="date-field">
+            <label for="recToDate">To</label>
+            <input type="date" id="recToDate" onchange="onRecCustomDate()" />
+          </div>
+          <div class="date-actions">
+            <button type="button" class="btn secondary" style="min-height:36px;padding:0 12px;font-size:12px;" onclick="clearRecFilters()">Clear Filters</button>
+          </div>
+        </div>
+        <div class="meta-bar">
+          <span id="recCount">{rec_count} saved</span>
+          <span id="recActiveFilterLabel"></span>
+        </div>
+        <div id="recs">{rec_rows}</div>
       </div>
     </section>
   </main>
+
+  <nav class="bottom-nav" aria-label="Views">
+    <div class="bottom-nav-inner">
+      <div class="tabs">
+        <button type="button" class="tab-btn active" data-tab="memory" onclick="showTab('memory')">Memory</button>
+        <button type="button" class="tab-btn" data-tab="live" onclick="showTab('live')">Live <span id="liveDot" class="{live_dot_cls}"></span></button>
+        <button type="button" class="tab-btn" data-tab="home" onclick="showTab('home')">Home</button>
+        <button type="button" class="tab-btn" data-tab="recordings" onclick="showTab('recordings')">Videos <span class="tab-count" id="recTabCount">{rec_count}</span></button>
+      </div>
+    </div>
+  </nav>
 
   <script>
     const tok = "{tok_q}";
@@ -2211,6 +2260,7 @@ async def dashboard(request: Request, token: str | None = Query(default=None)):
       document.querySelectorAll(".panel").forEach(p => p.classList.toggle("active", p.id === "tab-" + name));
       if (name === "live") pollHealth();
       if (name === "home") loadHome();
+      if (name === "recordings") loadRecs();
     }}
 
     function toggleDates() {{
@@ -2415,6 +2465,135 @@ async def dashboard(request: Request, token: str | None = Query(default=None)):
         el.innerHTML = htmlOut;
       }} catch (err) {{
         el.innerHTML = '<div class="empty">Failed to load memories.</div>';
+      }}
+    }}
+
+    let activeRecPreset = "all";
+
+    function toggleRecDates() {{
+      const row = document.getElementById("recDateRangeRow");
+      const open = row.classList.toggle("open");
+      document.getElementById("recCustomToggle").classList.toggle("active", open && !activeRecPreset);
+    }}
+
+    function highlightRecPreset(preset) {{
+      activeRecPreset = preset;
+      document.querySelectorAll("#recPresets .pill[data-preset]").forEach(btn => {{
+        btn.classList.toggle("active", btn.dataset.preset === preset);
+      }});
+      const hasCustom = !preset && (document.getElementById("recFromDate").value || document.getElementById("recToDate").value);
+      document.getElementById("recCustomToggle").classList.toggle("active", !!hasCustom);
+      const lbl = document.getElementById("recActiveFilterLabel");
+      if (preset && preset !== "all") {{
+        lbl.textContent = preset === "7d" ? "Last 7 days" : preset === "30d" ? "Last 30 days" : preset[0].toUpperCase() + preset.slice(1);
+      }} else if (hasCustom) {{
+        lbl.textContent = "Custom dates";
+      }} else {{
+        lbl.textContent = "";
+      }}
+    }}
+
+    function setRecPreset(preset) {{
+      const now = new Date();
+      const todayStr = localDateKey(now);
+      const fromEl = document.getElementById("recFromDate");
+      const toEl = document.getElementById("recToDate");
+      if (preset === "all") {{
+        fromEl.value = "";
+        toEl.value = "";
+        document.getElementById("recDateRangeRow").classList.remove("open");
+      }} else if (preset === "today") {{
+        fromEl.value = todayStr;
+        toEl.value = todayStr;
+      }} else if (preset === "yesterday") {{
+        const y = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+        const ys = localDateKey(y);
+        fromEl.value = ys;
+        toEl.value = ys;
+      }} else if (preset === "7d") {{
+        const s = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6);
+        fromEl.value = localDateKey(s);
+        toEl.value = todayStr;
+      }} else if (preset === "30d") {{
+        const s = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29);
+        fromEl.value = localDateKey(s);
+        toEl.value = todayStr;
+      }}
+      highlightRecPreset(preset);
+      loadRecs();
+    }}
+
+    function onRecCustomDate() {{
+      highlightRecPreset("");
+      loadRecs();
+    }}
+
+    function clearRecFilters() {{
+      document.getElementById("recQ").value = "";
+      setRecPreset("all");
+    }}
+
+    async function loadRecs() {{
+      const q = document.getElementById("recQ").value.trim();
+      const fromStr = document.getElementById("recFromDate").value;
+      const toStr = document.getElementById("recToDate").value;
+      const params = new URLSearchParams({{ token: tok, limit: "100" }});
+      if (q) params.set("q", q);
+      const fromIso = localDayBoundaryIso(fromStr, false);
+      const toIso = localDayBoundaryIso(toStr, true);
+      if (fromIso) params.set("from_ts", fromIso);
+      if (toIso) params.set("to_ts", toIso);
+
+      const el = document.getElementById("recs");
+      const cntEl = document.getElementById("recCount");
+      try {{
+        const r = await fetch("/recordings?" + params.toString());
+        const d = await r.json();
+        const items = d.items || [];
+        cntEl.textContent = items.length === 1 ? "1 video" : `${{items.length}} videos`;
+        if (!q && !fromStr && !toStr) {{
+          const tc = document.getElementById("recTabCount");
+          if (tc) tc.textContent = String(items.length);
+        }}
+        if (!items.length) {{
+          el.innerHTML = '<div class="empty">No recordings match these filters.</div>';
+          return;
+        }}
+        let htmlOut = "";
+        let lastDayKey = "";
+        for (const rec of items) {{
+          const dt = parseIso(rec.created_at);
+          const dk = dt ? localDateKey(dt) : "unknown";
+          if (dk !== lastDayKey) {{
+            lastDayKey = dk;
+            htmlOut += `<div class="day-hdr">${{esc(dt ? dayHeaderLabel(dt) : "Unknown Date")}}</div>`;
+          }}
+          const timeStr = dt ? fmtTime.format(dt) : esc(rec.created_at);
+          const fullTitle = dt ? fmtFull.format(dt) : esc(rec.created_at);
+          const dur = `${{Math.round(Number(rec.duration_sec || 0))}}s`;
+          const mb = `${{(Number(rec.size_bytes || 0) / 1024 / 1024).toFixed(1)}} MB`;
+          const isOk = rec.status === "uploaded" || rec.status === "uploaded_private";
+          const stLbl = rec.status === "uploaded_private" ? "saved privately" : (rec.status || "");
+          const driveLink = (rec.gdrive_url && rec.status !== "uploaded_private")
+            ? `<a class="btn-link" href="${{esc(rec.gdrive_url)}}" target="_blank" rel="noopener">Open in Google Drive</a>`
+            : "";
+          const tx = rec.transcript_text ? `<div class="sub">${{esc(rec.transcript_text.slice(0, 280))}}</div>` : "";
+          htmlOut +=
+            `<div class="rec-card">` +
+            `<div class="meta">` +
+            `<span class="time-pill" title="${{esc(fullTitle)}}">${{esc(timeStr)}}</span>` +
+            `<span class="badge">${{esc(dur)}}</span>` +
+            `<span class="badge">${{esc(mb)}}</span>` +
+            `<span class="badge ${{isOk ? "mic_247" : ""}}">${{esc(stLbl)}}</span>` +
+            `</div>` +
+            `<div class="rec-name">${{esc(rec.filename || "")}}</div>` +
+            tx +
+            driveLink +
+            `</div>`;
+        }}
+        el.innerHTML = htmlOut;
+      }} catch (err) {{
+        el.innerHTML = '<div class="empty">Failed to load recordings.</div>';
       }}
     }}
 
