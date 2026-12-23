@@ -1001,59 +1001,99 @@ async def gdrive_sync_daily_transcript(day_str: str) -> str:
     md_bytes = ("\n".join(lines) + "\n").encode("utf-8")
 
     filename = f"{day_str}.md"
-    token, audio_folder_id = await gdrive_get_audio_target()
+    token, raw_audio_folder_id = await gdrive_get_audio_target()
+    audio_folder_id = raw_audio_folder_id
+    fallback_state_key = f"gdrive_audio_fallback:{raw_audio_folder_id}"
+    if not gdrive_screen_connected():
+        cached_fallback = get_state(fallback_state_key, "").strip()
+        if cached_fallback:
+            audio_folder_id = cached_fallback
     cache_key = f"gdrive_transcript:{audio_folder_id}:{day_str}"
     file_id = get_state(cache_key, "").strip()
 
+    async def _find_in_folder(client: httpx.AsyncClient, folder_id: str) -> str:
+        q = urllib.parse.quote(
+            f"name='{filename}' and '{folder_id}' in parents and trashed=false"
+        )
+        sr = await client.get(
+            f"https://www.googleapis.com/drive/v3/files?q={q}&fields=files(id,name)&pageSize=5",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        if sr.status_code == 200:
+            found = sr.json().get("files", [])
+            if found:
+                return found[0]["id"]
+        return ""
+
+    async def _patch_file(client: httpx.AsyncClient, fid: str) -> bool:
+        ur = await client.patch(
+            f"https://www.googleapis.com/upload/drive/v3/files/{fid}?uploadType=media",
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "text/markdown; charset=utf-8"},
+            content=md_bytes,
+        )
+        if ur.status_code == 404:
+            return False
+        if ur.status_code not in (200, 201):
+            raise RuntimeError(f"Drive transcript patch HTTP {ur.status_code}: {ur.text[:250]}")
+        return True
+
+    async def _create_in_folder(client: httpx.AsyncClient, folder_id: str) -> httpx.Response:
+        boundary = "cortex_md_boundary"
+        meta = json.dumps({"name": filename, "parents": [folder_id]}).encode("utf-8")
+        body = (
+            f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode("utf-8")
+            + meta
+            + f"\r\n--{boundary}\r\nContent-Type: text/markdown; charset=UTF-8\r\n\r\n".encode("utf-8")
+            + md_bytes
+            + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        )
+        return await client.post(
+            "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": f"multipart/related; boundary={boundary}",
+            },
+            content=body,
+        )
+
     async with httpx.AsyncClient(timeout=60) as client:
         if not file_id:
-            q = urllib.parse.quote(
-                f"name='{filename}' and '{audio_folder_id}' in parents and trashed=false"
-            )
-            sr = await client.get(
-                f"https://www.googleapis.com/drive/v3/files?q={q}&fields=files(id,name)&pageSize=5",
-                headers={"Authorization": f"Bearer {token}"},
-            )
-            if sr.status_code == 200:
-                found = sr.json().get("files", [])
-                if found:
-                    file_id = found[0]["id"]
-                    set_state(cache_key, file_id)
+            file_id = await _find_in_folder(client, audio_folder_id)
+            if file_id:
+                set_state(cache_key, file_id)
 
         if file_id:
-            ur = await client.patch(
-                f"https://www.googleapis.com/upload/drive/v3/files/{file_id}?uploadType=media",
-                headers={"Authorization": f"Bearer {token}", "Content-Type": "text/markdown; charset=utf-8"},
-                content=md_bytes,
-            )
-            if ur.status_code == 404:
+            if not await _patch_file(client, file_id):
                 set_state(cache_key, "")
                 file_id = ""
-            elif ur.status_code not in (200, 201):
-                raise RuntimeError(f"Drive transcript patch HTTP {ur.status_code}: {ur.text[:250]}")
 
         if not file_id:
-            boundary = "cortex_md_boundary"
-            meta = json.dumps({"name": filename, "parents": [audio_folder_id]}).encode("utf-8")
-            body = (
-                f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode("utf-8")
-                + meta
-                + f"\r\n--{boundary}\r\nContent-Type: text/markdown; charset=UTF-8\r\n\r\n".encode("utf-8")
-                + md_bytes
-                + f"\r\n--{boundary}--\r\n".encode("utf-8")
-            )
-            cr = await client.post(
-                "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": f"multipart/related; boundary={boundary}",
-                },
-                content=body,
-            )
-            if cr.status_code not in (200, 201):
-                raise RuntimeError(f"Drive transcript create HTTP {cr.status_code}: {cr.text[:250]}")
-            file_id = cr.json()["id"]
-            set_state(cache_key, file_id)
+            cr = await _create_in_folder(client, audio_folder_id)
+            if cr.status_code == 404 and not gdrive_screen_connected():
+                fallback_parent = GDRIVE_SCREEN_FOLDER_ID or GDRIVE_FOLDER_ID
+                if fallback_parent and fallback_parent != audio_folder_id:
+                    log.warning(
+                        "Drive audio folder %s returned 404; falling back to Transcripts/ under %s",
+                        audio_folder_id,
+                        fallback_parent,
+                    )
+                    set_state(f"gdrive_folder:{fallback_parent}:Transcripts", "")
+                    audio_folder_id = await gdrive_get_or_create_folder(
+                        "Transcripts", fallback_parent, access_token=token
+                    )
+                    set_state(fallback_state_key, audio_folder_id)
+                    cache_key = f"gdrive_transcript:{audio_folder_id}:{day_str}"
+                    existing_id = await _find_in_folder(client, audio_folder_id)
+                    if existing_id and await _patch_file(client, existing_id):
+                        file_id = existing_id
+                        set_state(cache_key, file_id)
+                    else:
+                        cr = await _create_in_folder(client, audio_folder_id)
+            if not file_id:
+                if cr.status_code not in (200, 201):
+                    raise RuntimeError(f"Drive transcript create HTTP {cr.status_code}: {cr.text[:250]}")
+                file_id = cr.json()["id"]
+                set_state(cache_key, file_id)
 
     log.info("Synced daily transcript %s -> Drive %s (%d entries)", filename, file_id, len(rows))
     return file_id
